@@ -129,7 +129,7 @@ flowchart TB
 
     subgraph L2["② API 网关层 · FastAPI"]
         direction LR
-        A1["认证鉴权<br/>JWT + API-Key"]
+        A1["认证鉴权<br/>JWT + API-Key + Casbin RBAC"]
         A2["中间件<br/>限流 · 日志 · 指标 · 全局异常"]
         A3["路由<br/>REST + SSE · 19 端点"]
     end

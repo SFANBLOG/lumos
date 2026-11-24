@@ -8,10 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.api.deps import AuthAny
+from app.core.rbac import tool_allowed
 from app.mcp.server import get_mcp_server
 
 router = APIRouter(prefix="/mcp", tags=["🔧 MCP 工具"])
@@ -22,20 +23,33 @@ class ToolCallRequest(BaseModel):
     arguments: dict[str, Any] = {}
 
 
+def _current_role(request: Request) -> str:
+    """读取全局 RBAC 中间件写入的角色; 未启用鉴权时按 owner 处理."""
+    return str(getattr(request.state, "rbac_role", "owner"))
+
+
 @router.get(
     "/tools",
-    summary="列出所有 MCP 工具 (含参数 schema)",
+    summary="列出当前角色可用的 MCP 工具 (含参数 schema)",
 )
-async def list_tools(_auth: AuthAny) -> list[dict[str, Any]]:
+async def list_tools(request: Request, _auth: AuthAny) -> list[dict[str, Any]]:
     server = get_mcp_server()
-    return server.list_tools()
+    role = _current_role(request)
+    return [item for item in server.list_tools() if tool_allowed(role, str(item.get("name", "")))]
 
 
 @router.post(
     "/tools/call",
-    summary="调用 MCP 工具",
+    summary="调用 MCP 工具 (Casbin 工具级授权)",
 )
-async def call_tool(req: ToolCallRequest, _auth: AuthAny) -> Any:
+async def call_tool(req: ToolCallRequest, request: Request, _auth: AuthAny) -> Any:
+    role = _current_role(request)
+    if not tool_allowed(role, req.tool_name):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"角色 {role} 无权调用 MCP 工具: {req.tool_name}",
+        )
+
     server = get_mcp_server()
     tool = server.get_tool(req.tool_name)
     if tool is None:

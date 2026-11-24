@@ -12,6 +12,7 @@ from app.middleware.error_handler import ErrorHandlerMiddleware
 from app.middleware.logging import RequestLoggingMiddleware
 from app.middleware.metrics import MetricsMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.rbac import CasbinRBACMiddleware
 
 
 def register_middleware(app: FastAPI) -> None:
@@ -20,3 +21,4 @@ def register_middleware(app: FastAPI) -> None:
     app.add_middleware(ErrorHandlerMiddleware)
     app.add_middleware(RateLimitMiddleware)
     app.add_middleware(RequestLoggingMiddleware)
+    app.add_middleware(CasbinRBACMiddleware)

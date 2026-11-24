@@ -1,0 +1,25 @@
+p, owner, ^.*$, *
+p, admin, ^/api/v1/.*$, *
+p, admin, ^mcp::.*$, *
+p, auditor, ^/api/v1/audit(/.*)?$, GET
+p, auditor, ^/api/v1/approvals(/.*)?$, GET
+p, auditor, ^/api/v1/contracts(/.*)?$, GET
+p, auditor, ^mcp::(law_search|clause_analyze|risk_assess)$, call
+p, member, ^/api/v1/contracts(/.*)?$, GET
+p, member, ^/api/v1/contracts(/.*)?$, POST
+p, member, ^/api/v1/contracts(/.*)?$, PATCH
+p, member, ^/api/v1/contracts(/.*)?$, DELETE
+p, member, ^/api/v1/ingest(/.*)?$, POST
+p, member, ^/api/v1/consult(/.*)?$, POST
+p, member, ^/api/v1/playbooks(/.*)?$, GET
+p, member, ^/api/v1/approvals(/.*)?$, GET
+p, member, ^/api/v1/exports(/.*)?$, POST
+p, member, ^/api/v1/sharing(/.*)?$, GET
+p, member, ^/api/v1/sharing(/.*)?$, POST
+p, member, ^/api/v1/feedback(/.*)?$, POST
+p, member, ^/api/v1/law-meta(/.*)?$, GET
+p, member, ^/api/v1/mcp/tools$, GET
+p, member, ^/api/v1/mcp/tools/call$, POST
+p, member, ^mcp::(law_search|clause_analyze|risk_assess|negotiation)$, call
+g, owner, admin
+g, admin, member
