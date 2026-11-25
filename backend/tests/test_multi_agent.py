@@ -204,7 +204,7 @@ class TestMultiAgentProtocol:
 
         summary = next(e for e in events if e.event == SSEEventType.SUMMARY)
         assert summary.data["agent_mode"] == "multi"
-        assert summary.data["overall_score"] == 45
+        assert summary.data["overall_score"] == 50
         assert summary.data["review_rounds"] == 0
         assert events[-1].event == SSEEventType.COMPLETE
 

@@ -13,7 +13,7 @@ from app.skills.base import BaseSkill
 _LEVEL_THRESHOLDS = [
     (30, "high"),
     (50, "medium"),
-    (70, "low"),
+    (85, "low"),
     (100, "safe"),
 ]
 
@@ -31,6 +31,22 @@ _RISK_SIGNALS: dict[str, int] = {
 }
 
 
+def calculate_safety_score(categories: list[str]) -> int:
+    """按风险分类计算确定性安全分 (0-100)."""
+    score = 100
+    for cat in categories:
+        score += _RISK_SIGNALS.get(cat, 0)
+    return max(0, min(100, score))
+
+
+def level_from_score(score: int) -> str:
+    """由分数唯一推导等级, 保证 score 与 level 永不矛盾."""
+    for threshold, level in _LEVEL_THRESHOLDS:
+        if score <= threshold:
+            return level
+    return "safe"
+
+
 class RiskScoringSkill(BaseSkill):
     """基于条款分类和数量计算合同安全评分."""
 
@@ -44,18 +60,8 @@ class RiskScoringSkill(BaseSkill):
         total_clauses: int,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        base_score = 100
-        for cat in categories:
-            base_score += _RISK_SIGNALS.get(cat, 0)
-
-        score = max(0, min(100, base_score))
-
-        level = "safe"
-        for threshold, lvl in _LEVEL_THRESHOLDS:
-            if score <= threshold:
-                level = lvl
-                break
-
+        score = calculate_safety_score(categories)
+        level = level_from_score(score)
         risk_ratio = len(categories) / max(total_clauses, 1)
 
         return {

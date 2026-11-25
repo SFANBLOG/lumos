@@ -18,6 +18,7 @@ from app.agent.state import AgentState, RiskAssessment
 from app.models.analysis import RiskCategory, RiskLevel
 from app.mcp.client import MCPClient
 from app.agent.playbooks import render_playbook
+from app.skills.risk_scoring import calculate_safety_score, level_from_score
 
 REVIEWER_SYSTEM_PROMPT = """\
 你是一位站在劳动者立场的合同风险审查专家。请综合合同条款和相关法律条文，对每一条可能存在风险的条款进行评估。
@@ -41,12 +42,11 @@ jurisdiction, training_bond
 
 ## 输出格式:
 请严格以 JSON 对象的形式输出，包含:
-- risks: 风险条目数组，每个元素包含: category, level, title, original_clause, explanation, legal_basis, score,
-  revised_clause (把 original_clause 逐条改写成合法表述的**完整条款文本**，不要只写「建议如何如何」),
-  rewrite_reason (说明这一条具体为什么这么改，不要泛泛而谈)
-- overall_score: 整体评分 (0-100, 整数)
-- overall_level: 整体风险等级 (high/medium/low/safe)
+- risks: 风险条目数组，每个元素包含: category, level, title, original_clause, explanation, legal_basis, score
 - summary: 一句话总结
+
+注意: 不要输出 overall_score / overall_level。整体评分由服务端依据风险分类按确定性规则计算，
+模型给出的整体分数不会被采信；风险条目的 level 只用于保守封顶，不能抬高分数。
 
 只输出合法的 JSON，不要添加 markdown 代码块标记或任何额外说明。
 """
@@ -133,6 +133,7 @@ class ReviewerAgent(BaseAgent):
 
     async def run(self, state: AgentState) -> AgentState:
         context = self._build_context(state)
+        llm_score: int | None = None
 
         try:
             content = await self.invoke_llm(f"请对以下合同进行风险审查:\n\n{context}")
@@ -144,6 +145,10 @@ class ReviewerAgent(BaseAgent):
             content = content.strip()
 
             parsed = json.loads(content)
+
+            raw_score = parsed.get("overall_score")
+            if isinstance(raw_score, int) and not isinstance(raw_score, bool):
+                llm_score = raw_score
 
             assessments: list[RiskAssessment] = []
             for item in parsed.get("risks", []):
@@ -157,21 +162,29 @@ class ReviewerAgent(BaseAgent):
                             explanation=item["explanation"],
                             legal_basis=item.get("legal_basis", ""),
                             negotiation_tip=item.get("negotiation_tip", ""),
-                            # redline v2: 保留 LLM 的逐条改写, 由 redline_engine
-                            # 做合法性校验后采用; 不合法时按本条原文规则兜底。
-                            llm_revised_clause=str(item.get("revised_clause", "") or ""),
-                            llm_rewrite_reason=str(item.get("rewrite_reason", "") or ""),
                             score=int(item.get("score", 50)),
                         )
                     )
                 except (ValueError, KeyError) as e:
                     logger.warning(f"  ⚠️ 跳过无效条目: {e}")
 
-            state.overall_score = int(parsed.get("overall_score", 60))
-            try:
-                state.overall_level = RiskLevel(parsed.get("overall_level", "medium"))
-            except ValueError:
-                state.overall_level = RiskLevel.MEDIUM
+            # 确定性基线: 抽取节点识别出的风险分类 + 审查命中的风险分类, 取保守分。
+            # 模型不能抬高分数; 被标记为高危的条目只做保守封顶。
+            clause_categories = [
+                clause.category.value
+                for clause in state.extracted_clauses
+                if clause.category is not None
+            ]
+            review_categories = [a.category.value for a in assessments]
+            score = min(
+                calculate_safety_score(clause_categories),
+                calculate_safety_score(review_categories),
+            )
+            if any(a.level == RiskLevel.HIGH for a in assessments):
+                score = min(score, 50)
+
+            state.overall_score = score
+            state.overall_level = RiskLevel(level_from_score(score))
             state.summary = parsed.get("summary", "分析完成，请查看详细风险报告。")
 
             level_order = {RiskLevel.HIGH: 0, RiskLevel.MEDIUM: 1, RiskLevel.LOW: 2, RiskLevel.SAFE: 3}
@@ -185,22 +198,27 @@ class ReviewerAgent(BaseAgent):
             self._fallback(state)
 
         self._apply_quality_gate(state)
-        # 让 SSE 的 RISK_FOUND 事件也带上逐条改写; review_enrichment 会按
-        # revision_method 幂等跳过, 因此两处调用不会产生重复改写。
-        from app.agent.redline_engine import attach_rewrites
 
-        attach_rewrites(state.risk_assessments)
+        notes: list[str] = []
+        if llm_score is not None and abs(llm_score - state.overall_score) > 15:
+            notes.append(
+                f"模型自评分 {llm_score} 与规则评分 {state.overall_score} 偏差较大，已采用保守规则分"
+            )
+        if state.confidence_score < 70:
+            capped = min(state.overall_score, 70)
+            if capped != state.overall_score:
+                state.overall_score = capped
+                state.overall_level = RiskLevel(level_from_score(capped))
+            notes.append("证据完整性不足，整体评分按保守上限处理，依据待人工复核")
+        if notes:
+            state.quality_issues.extend(notes)
+            state.summary = "【评分需人工复核】" + state.summary
+
         return state
 
     @staticmethod
     def _build_context(state: AgentState) -> str:
-        parts = [render_playbook()]
-        # 长期记忆召回: 仅作为统计性参考, 明确要求仍以法条核验为准,
-        # 避免把历史误报统计变成新的偏见来源。
-        if state.memory_hints:
-            parts.append("\n## 历史审查记忆 (仅供参考, 不替代法条核验):\n")
-            parts.extend(f"- {hint}\n" for hint in state.memory_hints[:5])
-        parts.append("\n## 合同条款:\n")
+        parts = [render_playbook(), "\n## 合同条款:\n"]
         for clause in state.extracted_clauses:
             cat = f" [{clause.category.value}]" if clause.category else ""
             parts.append(f"### 第 {clause.clause_index} 条{cat}: {clause.title}\n{clause.content}\n")
@@ -208,6 +226,10 @@ class ReviewerAgent(BaseAgent):
             parts.append("\n## 相关法律条文:\n")
             for ref in state.legal_references:
                 parts.append(f"- {ref.law_name} {ref.article}: {ref.content}\n")
+        if state.memory_hints:
+            parts.append("\n## 历史审查经验 (仅供参考, 不得替代本合同的法条核验):\n")
+            for hint in state.memory_hints:
+                parts.append(f"- {hint}\n")
         return "\n".join(parts)
 
     @staticmethod
@@ -232,7 +254,7 @@ class ReviewerAgent(BaseAgent):
         # 避免把未完成的审查误报为「低风险 / 0 问题」
         state.ai_degraded = True
         state.overall_score = 0
-        state.overall_level = RiskLevel.MEDIUM
+        state.overall_level = RiskLevel(level_from_score(0))
         state.summary = (
             "⚠️ AI 深度分析不可用，本次未能完成真实的风险识别；"
             "降级提示仅供参考，不可作为合规判断或放行依据。"

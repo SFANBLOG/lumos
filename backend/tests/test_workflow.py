@@ -150,8 +150,8 @@ class TestWorkflowGraph:
         assert len(st.legal_references) >= 1
         assert len(st.risk_assessments) == 1
         assert st.risk_assessments[0].negotiation_tip  # negotiator 已补全话术
-        assert st.overall_score == 45
-        assert st.overall_level.value == "high"
+        assert st.overall_score == 50
+        assert st.overall_level.value == "medium"
 
     def test_events_timeline_protocol(self, fake_llm, fake_mcp, sample_state) -> None:
         events = _collect(
@@ -179,7 +179,7 @@ class TestWorkflowGraph:
         summary = next(e for e in events if e.event == SSEEventType.SUMMARY)
         assert summary.data["total_clauses"] == 2
         assert summary.data["total_risks"] == 1
-        assert summary.data["overall_score"] == 45
+        assert summary.data["overall_score"] == 50
 
     def test_reviewer_error_fails_loud(
         self, monkeypatch, fake_llm, fake_mcp
