@@ -20,6 +20,7 @@ from app.core.database import async_session_factory
 from app.core.rbac import api_allowed
 from app.core.security import decode_access_token
 from app.models.user import User
+from app.rag.scope import DataScope, reset_data_scope, set_data_scope
 
 _PUBLIC_EXACT_PATHS = {
     "/",
@@ -63,10 +64,13 @@ class CasbinRBACMiddleware(BaseHTTPMiddleware):
             return await call_next(request)
 
         role: str
+        # 数据级隔离范围: 默认只放行公开语料, 认证成功后收窄到当前用户机构。
+        scope = DataScope.public_only()
         api_key = request.headers.get("X-API-Key")
         if api_key and api_key == settings.api_secret_key:
             # 程序调用方使用 API Key，按最高权限主体处理。
             role = "owner"
+            scope = DataScope(include_private=True)
         else:
             authorization = request.headers.get("Authorization", "")
             token = authorization[7:] if authorization.startswith("Bearer ") else authorization
@@ -95,6 +99,11 @@ class CasbinRBACMiddleware(BaseHTTPMiddleware):
                 return JSONResponse(status_code=403, content={"detail": "账号已停用"})
 
             role = str(getattr(user.role, "value", user.role)).lower()
+            scope = DataScope(
+                org_id=str(getattr(user, "org_id", "") or ""),
+                owner_id=str(user.id),
+                include_private=role == "owner",
+            )
 
         if not api_allowed(role, request.url.path, request.method):
             return JSONResponse(
@@ -108,4 +117,8 @@ class CasbinRBACMiddleware(BaseHTTPMiddleware):
             )
 
         request.state.rbac_role = role
-        return await call_next(request)
+        token = set_data_scope(scope)
+        try:
+            return await call_next(request)
+        finally:
+            reset_data_scope(token)

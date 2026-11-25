@@ -13,6 +13,7 @@ from loguru import logger
 
 from app.models.analysis import RiskCategory
 from app.rag.vector_store import search_laws
+from app.rag.scope import DataScope
 
 _CATEGORY_VALUES = [c.value for c in RiskCategory]
 
@@ -41,11 +42,17 @@ class LawSearchTool:
         query: str,
         top_k: int = 5,
         category: str | None = None,
+        scope: DataScope | None = None,
     ) -> dict[str, Any]:
         logger.debug(f"[law_search] query={query!r} top_k={top_k}")
-        # 检索链路含本地 embedding/网络调用, 移至线程池避免阻塞事件循环
+        # scope 由服务端从请求上下文注入, 不暴露在 input_schema, 调用方无法伪造。
+        # asyncio.to_thread 会复制 ContextVar, 未显式传 scope 时也能继承请求范围。
         results = await asyncio.to_thread(
-            search_laws, query=query, n_results=top_k, category=category
+            search_laws,
+            query=query,
+            n_results=top_k,
+            category=category,
+            scope=scope,
         )
         return {
             "query": query,

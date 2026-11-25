@@ -22,6 +22,12 @@ from pymilvus import DataType, MilvusClient
 from app.core.config import get_settings
 from app.rag.embeddings import embedding_dim, embedding_signature, embed_query, embed_texts
 from app.rag.law_corpus import ALL_LAWS
+from app.rag.scope import (
+    VISIBILITY_PUBLIC,
+    combine_milvus_filter,
+    get_data_scope,
+    milvus_visibility_expr,
+)
 
 settings = get_settings()
 
@@ -70,6 +76,11 @@ def _build_schema_and_index(dim: int) -> tuple:
     schema.add_field("content", DataType.VARCHAR, max_length=4096)
     schema.add_field("keywords", DataType.VARCHAR, max_length=1024)
     schema.add_field("category", DataType.VARCHAR, max_length=128)
+    # 数据级隔离字段: 现有公开法条写入 default/public, 后续机构私有 Chunk
+    # 写入对应 tenant_id / owner_id / visibility, 检索时按 scope 过滤。
+    schema.add_field("tenant_id", DataType.VARCHAR, max_length=64)
+    schema.add_field("owner_id", DataType.VARCHAR, max_length=64)
+    schema.add_field("visibility", DataType.VARCHAR, max_length=16)
     schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim)
 
     index_params = get_milvus_client().prepare_index_params()
@@ -172,6 +183,9 @@ def init_milvus() -> None:
                 "content": law["content"],
                 "keywords": keywords_str,
                 "category": law.get("category", ""),
+                "tenant_id": str(law.get("tenant_id", "default") or "default"),
+                "owner_id": str(law.get("owner_id", "") or ""),
+                "visibility": str(law.get("visibility", VISIBILITY_PUBLIC) or VISIBILITY_PUBLIC),
                 "embedding": None,  # 占位, 下面统一填充
             })
 
@@ -192,13 +206,20 @@ def search_milvus(
     query: str,
     n_results: int = 5,
     category: str | None = None,
+    scope=None,
 ) -> list[dict]:
-    """向量通道语义检索 (余弦相似度降序)."""
+    """向量通道语义检索 (余弦相似度降序).
+
+    ``scope`` 为 None 时读取当前 ContextVar; 数据级过滤在 Milvus 的
+    ``filter`` 表达式里完成, 不会把越权候选拉回应用层再丢弃。
+    """
     client = get_milvus_client()
     name = collection_full_name()
     query_vector = embed_query(query)
 
-    filter_expr = f'category == "{category}"' if category else ""
+    effective_scope = scope if scope is not None else get_data_scope()
+    category_expr = f'category == "{category}"' if category else ""
+    filter_expr = combine_milvus_filter(category_expr, milvus_visibility_expr(effective_scope))
     search_params = {"metric_type": "COSINE", "params": {"nprobe": 16}}
     results = client.search(
         collection_name=name,
@@ -206,7 +227,10 @@ def search_milvus(
         anns_field="embedding",
         limit=n_results,
         filter=filter_expr,
-        output_fields=["law_name", "article", "content", "keywords", "category"],
+        output_fields=[
+            "law_name", "article", "content", "keywords", "category",
+            "tenant_id", "owner_id", "visibility",
+        ],
         search_params=search_params,
     )
 
@@ -223,6 +247,9 @@ def search_milvus(
             "content": hit.get("content"),
             "keywords": hit.get("keywords"),
             "category": hit.get("category"),
+            "tenant_id": hit.get("tenant_id", "default"),
+            "owner_id": hit.get("owner_id", ""),
+            "visibility": hit.get("visibility", VISIBILITY_PUBLIC),
             "score": similarity,
         })
     return matches

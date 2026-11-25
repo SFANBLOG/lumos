@@ -15,6 +15,7 @@ from functools import lru_cache
 from loguru import logger
 
 from app.rag.law_corpus import ALL_LAWS
+from app.rag.scope import get_data_scope
 
 __all__ = ["bm25_search_laws", "get_bm25_index", "zh_tokenize"]
 
@@ -97,6 +98,7 @@ class BM25Index:
         query: str,
         top_k: int = 5,
         category: str | None = None,
+        scope=None,
     ) -> list[dict]:
         """
         BM25 检索, 返回与向量通道同构的命中列表 (按分数降序).
@@ -106,6 +108,7 @@ class BM25Index:
         零分文档 (未命中任何查询词) 不进入候选: 否则会以 rank 形式
         混入 RRF 融合, 稀释真实相关命的排序与相关度分数。
         """
+        effective_scope = scope if scope is not None else get_data_scope()
         scores = self._bm25.get_scores(zh_tokenize(query))
 
         ranked = sorted(
@@ -119,6 +122,12 @@ class BM25Index:
                 break  # 降序排列, 后续均为零分
             law = self._laws[idx]
             if category and law.get("category") != category:
+                continue
+            if not effective_scope.allows(
+                str(law.get("tenant_id", "default") or "default"),
+                str(law.get("owner_id", "") or ""),
+                str(law.get("visibility", "public") or "public"),
+            ):
                 continue
             hits.append({
                 "law_name": law["law_name"],
@@ -145,6 +154,7 @@ def bm25_search_laws(
     query: str,
     top_k: int = 5,
     category: str | None = None,
+    scope=None,
 ) -> list[dict]:
     """BM25 关键词通道检索入口."""
-    return get_bm25_index().search(query, top_k=top_k, category=category)
+    return get_bm25_index().search(query, top_k=top_k, category=category, scope=scope)

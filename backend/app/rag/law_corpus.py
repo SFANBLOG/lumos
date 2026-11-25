@@ -361,6 +361,11 @@ def _load_full_corpus() -> list[dict]:
     region = os.getenv("LUMOS_LAW_REGION", "").strip()
     for law in unique:
         attach_metadata(law, region=region)
+        # 数据级隔离默认字段: 内置公开法条归 default 机构 / public 可见。
+        # 机构私有 Chunk 入库时覆盖这三个字段即可沿用同一套过滤逻辑。
+        law.setdefault("tenant_id", "default")
+        law.setdefault("owner_id", "")
+        law.setdefault("visibility", "public")
     return active_laws(unique, region=region)
 
 

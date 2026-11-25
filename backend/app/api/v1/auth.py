@@ -25,6 +25,10 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     captcha_token: str = Field(min_length=1)
     captcha_answer: str = Field(min_length=1, max_length=8)
+    # 生产环境应由企业身份源下发; 这里仅做格式约束, 隔离仍按该字段生效。
+    org_id: str = Field(
+        default="default", max_length=64, pattern=r"^[A-Za-z0-9_.-]+$"
+    )
 
 
 class LoginRequest(BaseModel):
@@ -58,6 +62,7 @@ class UserResponse(BaseModel):
     email: str
     is_active: bool
     role: UserRole
+    org_id: str
 
     class Config:
         from_attributes = True
@@ -93,6 +98,7 @@ async def register(
         email=request.email,
         hashed_password=hash_password(request.password),
         role=(UserRole.OWNER if request.email.lower() in get_settings().bootstrap_owner_email_set else UserRole.MEMBER),
+        org_id=request.org_id,
     )
     session.add(user)
     await record_audit_event(

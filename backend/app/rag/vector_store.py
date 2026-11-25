@@ -48,12 +48,15 @@ def _vector_search(
     query: str,
     n_results: int,
     category: str | None,
+    scope=None,
 ) -> list[dict]:
     """向量通道: 仅 Milvus. 任意异常均关闭向量通道 (BM25 仍可用)."""
     try:
         from app.rag.milvus_store import search_milvus
 
-        hits = search_milvus(query, n_results=n_results, category=category)
+        hits = search_milvus(
+            query, n_results=n_results, category=category, scope=scope
+        )
         logger.debug(f"[vector] Milvus 召回 {len(hits)} 条")
         return [_tag_channel(h, "vector") for h in hits]
     except EmbeddingNotReadyError:
@@ -70,6 +73,7 @@ def search_laws(
     query: str,
     n_results: int = 5,
     category: str | None = None,
+    scope=None,
 ) -> list[dict]:
     """混合检索: 双路召回 (向量 Milvus + BM25) → RRF 融合 → 精排 (Reranker).
 
@@ -85,7 +89,7 @@ def search_laws(
 
     vector_hits: list[dict] = []
     try:
-        vector_hits = _vector_search(query, pool, category)
+        vector_hits = _vector_search(query, pool, category, scope)
     except EmbeddingNotReadyError as e:
         logger.warning(f"⚠️ embedding 通道不可用, 仅 BM25 关键词通道: {e}")
     except Exception as e:  # noqa: BLE001
@@ -93,7 +97,10 @@ def search_laws(
 
     bm25_hits: list[dict] = []
     try:
-        bm25_hits = [_tag_channel(h, "bm25") for h in bm25_search_laws(query, pool, category)]
+        bm25_hits = [
+            _tag_channel(h, "bm25")
+            for h in bm25_search_laws(query, pool, category, scope=scope)
+        ]
     except Exception as e:  # noqa: BLE001
         logger.error(f"BM25 通道检索失败: {e}")
 

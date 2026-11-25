@@ -107,6 +107,10 @@ async def init_db() -> None:
             # 审查增强层: risk_items 的逐条改写列 (允许 NULL, 读取侧兜底),
             # 以及要素表的语义级检测列 (带默认值, 历史行直接回填)。
             column_additions = {
+                "users": {
+                    # 数据级隔离维度: 旧库补列后历史用户归入 default 机构。
+                    "org_id": "VARCHAR(64) NOT NULL DEFAULT 'default'",
+                },
                 "risk_items": {
                     "suggested_revision": "MEDIUMTEXT NULL",
                     "revision_reason": "MEDIUMTEXT NULL",

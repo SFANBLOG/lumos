@@ -37,6 +37,12 @@ class User(SQLModel, table=True):
     hashed_password: str = Field(description="哈希后的密码")
     is_active: bool = Field(default=True, description="是否激活")
     role: UserRole = Field(default=UserRole.MEMBER, index=True, description="工作区角色")
+    org_id: str = Field(
+        default="default",
+        index=True,
+        max_length=64,
+        description="所属机构 ID (数据级隔离维度)",
+    )
     created_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
         description="创建时间",
