@@ -1,19 +1,23 @@
 """
 数据库引擎与会话管理.
 
-使用 SQLModel + aiomysql 提供异步 MySQL 支持。
+使用 SQLModel 提供异步数据库支持:
+- 主库: MySQL (aiomysql) / PostgreSQL (asyncpg)
+- 降级: MySQL 不可用时自动切 SQLite (aiosqlite), 保证核心流程可用
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from pathlib import Path
 
+from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy import make_url, text
 from sqlalchemy.orm import sessionmaker
 from sqlmodel import SQLModel
 
-from app.core.config import get_settings
+from app.core.config import BASE_DIR, get_settings
 
 settings = get_settings()
 
@@ -23,29 +27,71 @@ _ASYNCPG_KEEP = {"ssl", "sslcert", "sslkey", "sslrootcert", "sslpassword"}
 
 
 def _async_url(url):
-    """托管平台注入的 postgresql:// 为同步驱动, 改写为 asyncpg 异步驱动.
+    """同步驱动改写为异步驱动.
 
-    asyncpg 的 connect() 不接受 libpq 风格参数 (如 sslmode), 未知参数会直接
-    TypeError, 因此对查询串做映射 (sslmode→ssl) 并丢弃其余未知键。
+    - postgresql:// → postgresql+asyncpg (并清洗 libpq 参数)
+    - sqlite:// → sqlite+aiosqlite
     """
     parsed = make_url(url)
-    if parsed.get_backend_name() != "postgresql":
-        return parsed
-    query = dict(parsed.query)
-    if "sslmode" in query:
-        query.setdefault("ssl", query["sslmode"])
-        del query["sslmode"]
-    query = {k: v for k, v in query.items() if k in _ASYNCPG_KEEP}
-    return parsed.set(drivername="postgresql+asyncpg", query=query)
+    if parsed.get_backend_name() == "postgresql":
+        query = dict(parsed.query)
+        if "sslmode" in query:
+            query.setdefault("ssl", query["sslmode"])
+            del query["sslmode"]
+        query = {k: v for k, v in query.items() if k in _ASYNCPG_KEEP}
+        return parsed.set(drivername="postgresql+asyncpg", query=query)
+    if parsed.get_backend_name() == "sqlite" and "+" not in parsed.drivername:
+        return parsed.set(drivername="sqlite+aiosqlite")
+    return parsed
 
 
-# 异步引擎
-engine = create_async_engine(
-    _async_url(settings.database_url),
-    echo=settings.database_echo,
-    future=True,
-    pool_pre_ping=True,
-)
+def _sqlite_fallback_url() -> str:
+    """构造 SQLite 降级库 URL (自动建父目录)."""
+    raw = (settings.database_sqlite_path or "").strip()
+    path = Path(raw) if raw else BASE_DIR / "data" / "lumos_fallback.db"
+    if not path.is_absolute():
+        path = BASE_DIR / path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return f"sqlite+aiosqlite:///{path}"
+
+
+def _effective_database_url() -> str:
+    """解析实际生效的数据库 URL: MySQL 探活失败则降级 SQLite."""
+    configured = settings.database_url
+    if settings.is_sqlite:
+        return configured
+    if not settings.database_fallback_to_sqlite:
+        return configured
+    parsed = make_url(configured)
+    if parsed.get_backend_name() not in {"mysql", "postgresql"}:
+        return configured
+    try:
+        import pymysql
+        conn = pymysql.connect(
+            host=parsed.host or "localhost", port=int(parsed.port or 3306),
+            user=parsed.username or "", password=parsed.password or "",
+            database=parsed.database or "", connect_timeout=2,
+        )
+        conn.close()
+        return configured
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ 主库探活失败, 降级 SQLite: {type(e).__name__}: {e}")
+        return _sqlite_fallback_url()
+
+
+def _engine_kwargs(url):
+    """按后端类型产出引擎参数 (SQLite 不使用连接池)."""
+    kwargs = {"echo": settings.database_echo, "future": True}
+    if url.get_backend_name() == "sqlite":
+        kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["pool_pre_ping"] = True
+    return kwargs
+
+
+# 异步引擎 (启动期探测, 失败自动降级 SQLite)
+_effective_url = _async_url(_effective_database_url())
+engine = create_async_engine(_effective_url, **_engine_kwargs(_effective_url))
 
 # 异步会话工厂
 async_session_factory = sessionmaker(

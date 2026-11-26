@@ -49,8 +49,12 @@ class Settings(BaseSettings):
     # 首个企业管理员白名单（逗号分隔）；匹配邮箱注册后自动授予 owner。
     bootstrap_owner_emails: str = ""
 
-    # ── 数据库 (MySQL) ────────────────────────────────────────
+    # ── 数据库 (MySQL; 不可用时自动降级 SQLite) ──────────────
     database_url: str = "mysql+aiomysql://lumos:lumos@localhost:3306/lumos"
+    # SQLite 降级库路径 (留空=backend/data/lumos_fallback.db)
+    database_sqlite_path: str = ""
+    # MySQL 不可用时是否自动降级 SQLite (默认开启, 保核心流程可用)
+    database_fallback_to_sqlite: bool = True
     # 是否回显执行 SQL (调试用; 默认关闭, 避免控制台/日志被 SELECT 刷屏)
     database_echo: bool = False
 
@@ -60,16 +64,22 @@ class Settings(BaseSettings):
     llm_model_name: str = "deepseek-chat"
 
     # 嵌入模型 (RAG 真实 embedding)
-    # provider: local(默认, sentence-transformers 本地模型) | api(OpenAI 兼容 /embeddings)
+    # provider: local(默认, sentence-transformers 本地模型) | api(OpenAI 兼容 /embeddings) | hash(兜底, 零依赖)
     # 注意: 切换到不同模型/通道后向量索引会按签名自动重建
     embedding_provider: str = "local"
     embedding_model_name: str = "BAAI/bge-base-zh-v1.5"
     embedding_base_url: str = "https://api.deepseek.com/v1"
     embedding_api_key: str = ""
-    # 手动指定向量维度; 留空则由模型自动探测 (首次加载后确定)
+    # 手动指定向量维度; 留空则由模型自动探测 (首次加载后确定); hash 模式默认 512
     embedding_dim: int | None = None
+    # 本地/API embedding 均不可用时是否自动降级 hash 向量 (默认开启, 保核心检索可用)
+    embedding_fallback_to_hash: bool = True
     # 检索 query 前缀指令 (BGE 系列建议 query 加指令、文档不加; 留空=按模型自动适配)
     embedding_query_instruction: str = ""
+
+    # ── 向量库降级 (Milvus → 进程内内存余弦检索) ─────────────
+    vector_db_type: str = "milvus"  # milvus | memory; memory 直接用内置检索
+    memory_retrieval_max_docs: int = 5000  # 内存检索容量上限 (LRU 淘汰冷数据)
 
     # ── 混合检索 (Milvus 向量 + BM25 + RRF 融合) ──────────────
     hybrid_top_k_ratio: int = 2  # 融合前各通道候选数 = top_k × 该值
@@ -143,6 +153,10 @@ class Settings(BaseSettings):
     minio_secret_key: str = "minioadmin"
     minio_bucket: str = "lumos"
     minio_secure: bool = False
+    # MinIO 不可用 (连接失败/未配置) 时自动降级本地磁盘; 留空=backend/data/uploads
+    storage_local_dir: str = ""
+    # endpoint 留空时直接走本地磁盘 (零外部依赖)
+    minio_fallback_to_local: bool = True
     # 外部依赖不可用时的连接超时；避免开发机未启动容器时阻塞应用启动。
     dependency_connect_timeout_seconds: float = 2.0
     dependency_read_timeout_seconds: float = 5.0
@@ -212,6 +226,16 @@ class Settings(BaseSettings):
     @property
     def bootstrap_owner_email_set(self) -> set[str]:
         return {email.strip().lower() for email in self.bootstrap_owner_emails.split(",") if email.strip()}
+
+    @property
+    def is_sqlite(self) -> bool:
+        """当前数据库是否为 SQLite (降级态或显式配置)."""
+        return self.database_url.strip().lower().startswith("sqlite")
+
+    @property
+    def vector_backend(self) -> str:
+        """实际向量后端: memory 表示降级为进程内检索."""
+        return (self.vector_db_type or "milvus").strip().lower()
 
 
 @lru_cache

@@ -10,9 +10,9 @@
     3. 精排: 融合候选经 rerank_candidates 重排 (轻量可解释精排 /
        可选 CrossEncoder 语义重排), 并按 retrieval_min_similarity 阈值过滤。
 
-向量通道唯一后端为 Milvus (非 sqlite, 无 ChromaDB 降级路径);
-Milvus 不可用时向量通道直接关闭, 仅保留 BM25 关键词检索, 应用仍可启动。
-所有向量均由 ``app.rag.embeddings`` 的真实模型产出。
+向量通道降级链: Milvus (主) → 进程内内存余弦检索 (兜底).
+Milvus 不可用时自动切内存后端, 向量通道不中断; 两路均不可用时仅剩 BM25。
+所有向量均由 ``app.rag.embeddings`` 产出 (模型不可用时降级哈希向量)。
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def _tag_channel(hit: dict, channel: str) -> dict:
     return hit
 
 
-# ── 向量通道 (仅 Milvus) ───────────────────────────────────────
+# ── 向量通道 (Milvus → 内存检索 降级) ──────────────────────────
 
 
 def _vector_search(
@@ -50,7 +50,18 @@ def _vector_search(
     category: str | None,
     scope=None,
 ) -> list[dict]:
-    """向量通道: 仅 Milvus. 任意异常均关闭向量通道 (BM25 仍可用)."""
+    """向量通道: Milvus 优先, 故障降级进程内内存余弦检索."""
+    if settings.vector_backend == "memory":
+        try:
+            from app.rag.memory_store import memory_search_laws
+
+            hits = memory_search_laws(query, n_results, category)
+            logger.debug(f"[vector] 内存检索召回 {len(hits)} 条")
+            return [_tag_channel(h, "vector") for h in hits]
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"内存向量检索失败: {e}")
+            return []
+
     try:
         from app.rag.milvus_store import search_milvus
 
@@ -62,8 +73,15 @@ def _vector_search(
     except EmbeddingNotReadyError:
         raise
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"Milvus 检索失败, 跳过向量通道: {e}")
-        return []
+        logger.warning(f"⚠️ Milvus 检索失败, 降级内存检索: {e}")
+        try:
+            from app.rag.memory_store import memory_search_laws
+
+            hits = memory_search_laws(query, n_results, category)
+            return [_tag_channel(h, "vector") for h in hits]
+        except Exception as mem_e:  # noqa: BLE001
+            logger.error(f"内存向量检索亦失败, 关闭向量通道: {mem_e}")
+            return []
 
 
 # ── 混合检索入口 ───────────────────────────────────────────────
@@ -129,15 +147,24 @@ def search_laws(
 
 
 def init_vector_store() -> None:
-    """初始化向量库 (应用启动时调用), 仅 Milvus."""
+    """初始化向量库 (应用启动时调用): Milvus → 内存检索降级."""
     try:
-        # 尽早暴露 embedding 配置问题 (真实模型加载/连通性)
         from app.rag.embeddings import get_embedder
 
         embedder = get_embedder()
         logger.info(f"🧠 embedding 就绪 | {embedder.signature} | dim={embedding_dim()}")
     except EmbeddingNotReadyError as e:
         logger.error(f"❌ embedding 通道不可用, 语义检索将不可用: {e}")
+        return
+
+    if settings.vector_backend == "memory":
+        try:
+            from app.rag.memory_store import get_memory_store
+
+            get_memory_store().ensure_loaded()
+            logger.info("🧠 向量后端: 进程内内存检索 (显式配置)")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"内存向量库初始化失败: {e}")
         return
 
     try:
@@ -148,7 +175,14 @@ def init_vector_store() -> None:
     except EmbeddingNotReadyError:
         raise
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"⚠️ Milvus 不可用, 向量通道关闭, 仅保留 BM25 关键词检索: {e}")
+        logger.warning(f"⚠️ Milvus 不可用, 降级进程内内存检索: {e}")
+        try:
+            from app.rag.memory_store import get_memory_store
+
+            get_memory_store().ensure_loaded()
+            logger.info("🧠 内存向量库已就绪 (降级接管向量通道)")
+        except Exception as mem_e:  # noqa: BLE001
+            logger.error(f"内存向量库初始化失败, 仅保留 BM25: {mem_e}")
 
 
 # 供外部确认语料/embedding 签名 (调试用)

@@ -161,16 +161,23 @@ class TestHybridSearch:
         monkeypatch.setattr(vector_store, "bm25_search_laws", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("bm25 down")))
         assert vector_store.search_laws("查询", n_results=3) == []
 
-    def test_milvus_failure_disables_vector_channel(self, monkeypatch) -> None:
+    def test_milvus_failure_falls_back_to_memory(self, monkeypatch) -> None:
+        import app.rag.memory_store as memory_store
         import app.rag.milvus_store as milvus_store
 
         def broken_milvus(*args, **kwargs) -> list[dict]:
             raise RuntimeError("milvus unreachable")
 
+        def fake_memory(query, n_results=5, category=None) -> list[dict]:
+            return [{"law_name": "劳动合同法", "article": "第39条", "content": "试用期",
+                     "keywords": "", "category": "", "similarity": 0.5}]
+
         monkeypatch.setattr(milvus_store, "search_milvus", broken_milvus)
+        monkeypatch.setattr(memory_store, "memory_search_laws", fake_memory)
         hits = vector_store._vector_search("试用期", n_results=3, category=None)
-        # 向量通道关闭, 不再回退 Chroma (sqlite); 返回空, BM25 关键词通道仍可用
-        assert hits == []
+        # Milvus 故障降级内存检索, 向量通道不中断
+        assert len(hits) > 0
+        assert all(h.get("_channel") == "vector" for h in hits)
 
 
 # ─── Embedding 通道抽象 ─────────────────────────────────────────

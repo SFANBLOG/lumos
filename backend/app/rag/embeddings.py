@@ -1,10 +1,14 @@
 """
-Embedding 提供者 (真实模型, 非占位向量).
+Embedding 提供者.
 
-支持两种通道, 通过 ``EMBEDDING_PROVIDER`` 切换:
+支持三种通道, 通过 ``EMBEDDING_PROVIDER`` 切换:
 - ``local`` (默认): sentence-transformers 本地模型, 默认
   ``BAAI/bge-base-zh-v1.5`` (768 维, 中文检索友好, 离线可用);
-- ``api``: OpenAI 兼容 ``/embeddings`` 接口 (如硅基流动 BAAI/bge-m3 等)。
+- ``api``: OpenAI 兼容 ``/embeddings`` 接口 (如硅基流动 BAAI/bge-m3 等);
+- ``hash`` (兜底): 字符 n-gram + md5 哈希投影, 零外部依赖, 模型不可用时自动降级。
+
+降级策略: local/api 依赖缺失或模型加载失败时, 若 EMBEDDING_FALLBACK_TO_HASH=True
+则自动切 hash 通道, 保证核心检索链路可用 (保可用非保效果)。
 
 向量库按 ``embedding_signature()`` 隔离: 切换模型/通道后索引自动重建,
 避免不同模型向量混在同一集合中导致检索失真。
@@ -15,7 +19,10 @@ BGE 系列检索约定: 仅对 query 追加指令前缀 (文档不做处理),
 
 from __future__ import annotations
 
+import hashlib
+import math
 import os
+import re
 import threading
 from abc import ABC, abstractmethod
 from functools import lru_cache
@@ -182,30 +189,84 @@ class ApiEmbedder(EmbeddingProvider):
         return client.embed_documents(texts)
 
 
+#: 哈希向量分词: ASCII 词/数字 + 单个汉字
+_HASH_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+|[\u4e00-\u9fff]")
+
+
+def _hash_embed(text: str, dim: int) -> list[float]:
+    """基于字符 n-gram 哈希的本地兜底向量化 (对中文语料稳定, 仅依赖标准库).
+
+    做法: 切出 ASCII 词和单汉字 → 补汉字的 2/3-gram 与英文词 bigram →
+    每个 gram 取 md5 摘要, 把摘要两段映射为下标和正负号累加 → L2 归一化。
+    """
+    vec = [0.0] * dim
+    text = text or ""
+    base = _HASH_TOKEN_RE.findall(text)
+    grams: list[str] = list(base)
+    cjk = [t for t in base if len(t) == 1 and "\u4e00" <= t <= "\u9fff"]
+    for n in (2, 3):
+        for i in range(len(cjk) - n + 1):
+            grams.append("".join(cjk[i : i + n]))
+    words = [t.lower() for t in base if len(t) > 1]
+    for i in range(len(words) - 1):
+        grams.append(words[i] + "_" + words[i + 1])
+    if not grams:
+        return vec
+    for g in grams:
+        h = hashlib.md5(g.encode("utf-8")).digest()
+        for k in (0, 4):
+            idx = int.from_bytes(h[k : k + 4], "little") % dim
+            sign = 1.0 if h[k + 4] % 2 == 0 else -1.0
+            vec[idx] += sign
+    norm = math.sqrt(sum(v * v for v in vec))
+    if norm > 0:
+        vec = [v / norm for v in vec]
+    return vec
+
+
+class HashEmbedder(EmbeddingProvider):
+    """零依赖哈希向量兜底通道 (BGE/API 不可用时降级)."""
+
+    provider = "hash"
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.model_name = f"char-ngram-md5-{dim}"
+        self._dim = dim
+
+    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+        return [_hash_embed(t, self.dim) for t in texts]
+
+
 @lru_cache
 def get_embedder() -> EmbeddingProvider:
-    """获取 embedding 提供者单例 (按配置的 provider/模型)."""
+    """获取 embedding 提供者单例 (按配置的 provider/模型).
+
+    local/api 不可用时按 EMBEDDING_FALLBACK_TO_HASH 自动降级 hash 通道;
+    降级会改变 embedding_signature, 向量库集合自动隔离重建, 避免混库。
+    """
     settings = get_settings()
     provider = (settings.embedding_provider or "local").strip().lower()
     model_name = settings.embedding_model_name.strip()
+
+    def _fallback(reason: str) -> HashEmbedder:
+        if not settings.embedding_fallback_to_hash:
+            raise EmbeddingNotReadyError(reason)
+        dim = int(settings.embedding_dim or 512)
+        logger.warning(f"⚠️ embedding 降级为哈希向量: {reason} | dim={dim}")
+        return HashEmbedder(dim)
 
     if provider == "local":
         try:
             import sentence_transformers  # noqa: F401  # 仅探测可用性
         except ImportError as e:
-            raise EmbeddingNotReadyError(
-                "本地 embedding 依赖未安装: pip install -e '.[embedding]' "
-                "(或设置 EMBEDDING_PROVIDER=api 使用 API 通道)"
-            ) from e
+            return _fallback(f"本地 embedding 依赖未安装: {e}")
         logger.info(f"🧠 embedding 通道: local | 模型: {model_name}")
         return LocalSentenceTransformerEmbedder(model_name)
 
     if provider == "api":
         if not settings.embedding_api_key:
-            raise EmbeddingNotReadyError(
-                "API embedding 通道需要配置 EMBEDDING_API_KEY / "
-                "EMBEDDING_BASE_URL / EMBEDDING_MODEL_NAME"
-            )
+            return _fallback("API embedding 通道未配置 EMBEDDING_API_KEY")
         logger.info(f"🧠 embedding 通道: api | 模型: {model_name} @ {settings.embedding_base_url}")
         return ApiEmbedder(
             model_name=model_name,
@@ -213,7 +274,12 @@ def get_embedder() -> EmbeddingProvider:
             base_url=settings.embedding_base_url,
         )
 
-    raise EmbeddingNotReadyError(f"未知 EMBEDDING_PROVIDER: {provider!r} (可选: local | api)")
+    if provider == "hash":
+        dim = int(settings.embedding_dim or 512)
+        logger.info(f"🧠 embedding 通道: hash (显式配置) | dim={dim}")
+        return HashEmbedder(dim)
+
+    raise EmbeddingNotReadyError(f"未知 EMBEDDING_PROVIDER: {provider!r} (可选: local | api | hash)")
 
 
 def embedding_signature() -> str:

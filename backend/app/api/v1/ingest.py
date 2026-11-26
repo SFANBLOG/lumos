@@ -102,7 +102,7 @@ async def ingest_file(
             detail=mismatch,
         )
 
-    # 原文存档 MinIO, 便于后续追溯
+    # 原文存档 (MinIO 优先, 故障时自动降级本地磁盘, 不阻断主流程)
     object_name = f"ingest/{uuid.uuid4()}.{ext}"
     try:
         upload_file(
